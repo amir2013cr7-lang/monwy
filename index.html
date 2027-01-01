@@ -73,6 +73,12 @@ h2{font-size:22px;font-weight:700;margin-bottom:12px}
 .empty{padding:14px 0}
 footer{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:40px;font-size:13px;color:var(--mute);align-items:center}
 footer button{font-size:13px;padding:6px 12px}
+.account{position:relative}
+.account summary{list-style:none;cursor:pointer;border:1px solid var(--line);background:var(--sf);border-radius:999px;padding:7px 14px}
+.account summary::-webkit-details-marker{display:none}
+.account form{position:absolute;z-index:2;right:0;top:48px;width:min(340px,calc(100vw - 40px));display:grid;gap:8px;background:var(--sf);border:1px solid var(--line);border-radius:16px;padding:18px;box-shadow:var(--sh)}
+.account form p{color:var(--mute);font-size:14px}
+.account .err{color:var(--bad);font-size:14px;min-height:1.2em}
 @media(max-width:860px){.cols{grid-template-columns:1fr;gap:34px}.hero{padding-top:30px}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
@@ -82,6 +88,16 @@ footer button{font-size:13px;padding:6px 12px}
 <header>
   <div class="brand">Ledgerly</div>
   <div class="month"><button id="prev" aria-label="Previous month">‹</button><span id="mlabel"></span><button id="next" aria-label="Next month">›</button></div>
+  <details class="account">
+    <summary>Sign in to existing account</summary>
+    <form id="lf">
+      <p>Sign in to load money saved to your existing account.</p>
+      <input id="em" type="email" placeholder="Email" autocomplete="username" required aria-label="Email">
+      <input id="pw" type="password" placeholder="Password" autocomplete="current-password" required aria-label="Password">
+      <button class="pri">Sign in</button>
+      <p id="lerr" class="err" role="alert"></p>
+    </form>
+  </details>
   <button id="theme" aria-label="Switch theme">Theme</button>
 </header>
 
@@ -360,6 +376,22 @@ $('#exp').onclick=()=>{
   const a=document.createElement('a');
   a.href=URL.createObjectURL(new Blob([JSON.stringify(S,null,2)],{type:'application/json'}));
   a.download='ledgerly-backup.json';a.click();
+};
+$('#lf').onsubmit=async e=>{
+  e.preventDefault();
+  $('#lerr').textContent='';
+  if(!sb){$('#lerr').textContent='Database client is not ready yet.';return}
+  if(loading){$('#lerr').textContent='Wait for the current database request to finish, then try again.';return}
+  try{
+    const{data,error}=await sb.auth.signInWithPassword({email:$('#em').value.trim(),password:$('#pw').value});
+    if(error)throw error;
+    if(!data.session)throw new Error('Sign-in succeeded but no session was returned.');
+    ready=false;hasRow=false;pendingTx=[];pendingDeletes=[];pendingSettings=null;
+    await begin(data.session,{...S,tx:[...S.tx]});
+    if(ready){$('#pw').value='';$('.account').open=false}
+  }catch(error){
+    $('#lerr').textContent='Couldn’t sign in: '+error.message;
+  }
 };
 /* ---------- start ---------- */
 let th;try{th=localStorage.getItem(TH)}catch(e){}
