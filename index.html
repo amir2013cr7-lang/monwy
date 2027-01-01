@@ -138,14 +138,18 @@ footer button{font-size:13px;padding:6px 12px}
 </footer>
 </div>
 
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
 <script>
 (()=>{
+const SUPABASE_URL='https://uavyipnrukrtcpxqbdxy.supabase.co';
+const SUPABASE_ANON_KEY='sb_publishable_QF8ekaFXoaql_1yLvEGi3Q_uB0uhDSP';
 const $=s=>document.querySelector(s),OLD='ledgerly.v2',TH='ledgerly.theme';
 const DEF=['Snacks','Food & drinks','Going out','Games','Tech & gadgets','Clothes & care','Transport','Gifts','Big purchase','Savings','Other'];
 const INC=['Work','Gift','Exchange','Other'];
 const PAL=['#4f7cff','#ff8a3d','#12b886','#e64980','#9775fa','#fab005','#15aabf','#82c91e','#f06595','#5c7cfa','#868e96','#e8590c'];
 const def=()=>({rate:89500,u0:'',l0:'',cats:[],tx:[]});
-let S=def(),tm;
+let S=def(),U=null,session=null,sb=null,busy=0,pend=false,hasRow=false,ready=false,loading=false,tm;
+let pendingTx=[],pendingDeletes=[],pendingSettings=null;
 try{
   const saved=JSON.parse(localStorage.getItem(OLD));
   if(saved&&typeof saved==='object'){
@@ -201,16 +205,130 @@ function sync(){
   catOpts();render();
 }
 
-/* ---------- Local storage: save and restore ---------- */
-function save(){
-  try{
-    localStorage.setItem(OLD,JSON.stringify(S));
-    say('Saved on this device');
-  }catch(e){
-    say('Couldn’t save: '+e.message,1);
+/* ---------- Supabase: load, save, sync ---------- */
+async function allTx(){
+  let rows=[],offset=0;
+  for(;;){
+    const{data,error}=await sb.from('transactions').select('*').order('date',{ascending:false}).order('created_at',{ascending:false}).range(offset,offset+999);
+    if(error)throw error;
+    rows=rows.concat(data);
+    if(data.length<1000)return rows;
+    offset+=1000;
   }
 }
-const queue=()=>{say('Saving…');clearTimeout(tm);tm=setTimeout(save,300)};
+async function pull(){
+  try{
+    const[tx,settings]=await Promise.all([allTx(),sb.from('settings').select('*').maybeSingle()]);
+    if(settings.error)throw settings.error;
+    S.tx=tx.map(x=>({id:x.id,type:x.type,cur:x.cur,cat:x.cat,amt:+x.amt,date:x.date,note:x.note||''}));
+    hasRow=!!settings.data;
+    if(settings.data){
+      S.u0=+settings.data.u0||'';
+      S.l0=+settings.data.l0||'';
+      S.rate=+settings.data.rate||89500;
+      S.cats=Array.isArray(settings.data.cats)?settings.data.cats:[];
+    }else if(tx.length){
+      S.u0='';S.l0='';S.rate=89500;S.cats=[];
+    }
+    sync();
+    say('Synced');
+    return true;
+  }catch(e){
+    say('Couldn’t load database data: '+e.message,1);
+    return false;
+  }
+}
+const refresh=()=>{if(U&&!busy&&!pend&&!document.hidden){if(ready)pull();else begin(session,local)}};
+async function write(query,msg){
+  busy++;say('Saving…');
+  try{
+    const{error}=await query;
+    if(error)throw error;
+    say('Synced');
+    return true;
+  }catch(e){
+    say(msg+e.message,1);
+    return false;
+  }finally{
+    busy--;
+  }
+}
+async function saveSettings(){
+  if(!U)return;
+  busy++;
+  try{
+    const{error}=await sb.from('settings').upsert({user_id:U,u0:+S.u0||0,l0:+S.l0||0,rate:+S.rate||89500,cats:S.cats,updated_at:new Date().toISOString()});
+    if(error)throw error;
+    hasRow=true;say('Synced');
+  }catch(e){
+    say('Couldn’t save settings to database: '+e.message,1);
+  }finally{
+    busy--;pend=false;
+  }
+}
+const queue=()=>{
+  saveLocal();
+  if(!ready){
+    pendingSettings={u0:S.u0,l0:S.l0,rate:S.rate,cats:[...S.cats]};
+    return;
+  }
+  pend=true;say('Saving…');clearTimeout(tm);tm=setTimeout(saveSettings,600);
+};
+
+/* ---------- Local storage: cache and restore ---------- */
+function saveLocal(){
+  try{
+    localStorage.setItem(OLD,JSON.stringify(S));
+  }catch(e){
+    say('Couldn’t save local backup: '+e.message,1);
+  }
+}
+function hasLocalData(s){
+  return s.tx.length>0||!!(+s.u0||+s.l0)||s.rate!==89500||s.cats.length>0;
+}
+async function migrate(local){
+  const rows=local.tx.filter(x=>x&&+x.amt>0&&/^\d{4}-\d{2}-\d{2}$/.test(x.date)).map(x=>({id:x.id||uuid(),type:x.type==='in'?'in':'out',cur:x.cur==='LBP'?'LBP':'USD',cat:String(x.cat||'Other'),amt:+x.amt,date:x.date,note:String(x.note||'')}));
+  for(let i=0;i<rows.length;i+=200){
+    const{error}=await sb.from('transactions').insert(rows.slice(i,i+200));
+    if(error){say('Couldn’t restore saved transactions to database: '+error.message,1);return false}
+  }
+  S={...def(),...local,tx:rows};
+  await saveSettings();
+  if(!hasRow)return false;
+  saveLocal();await pull();
+  return true;
+}
+async function begin(sess,local){
+  if(loading||!sess)return;
+  loading=true;session=sess;U=sess.user.id;
+  try{
+    say('Loading from database…');
+    if(!await pull())return;
+    const draft={...local,...(pendingSettings||{}),tx:[...local.tx,...pendingTx]};
+    draft.tx=draft.tx.filter(x=>!pendingDeletes.includes(x.id));
+    if(!hasRow&&!S.tx.length&&hasLocalData(draft)){
+      S={...def(),...draft};
+      sync();
+      pendingSettings={u0:S.u0,l0:S.l0,rate:S.rate,cats:[...S.cats]};
+      if(!await migrate(draft))return;
+    }else{
+      const remoteIds=new Set(S.tx.map(x=>x.id));
+      S.tx=[...S.tx.filter(x=>!pendingDeletes.includes(x.id)),...pendingTx.filter(x=>!remoteIds.has(x.id))];
+      if(pendingSettings)Object.assign(S,pendingSettings);
+      sync();saveLocal();
+      for(const id of pendingDeletes){
+        if(remoteIds.has(id)&&!await write(sb.from('transactions').delete().eq('id',id),'Couldn’t delete transaction from database: '))return;
+      }
+      for(const x of pendingTx){
+        if(!remoteIds.has(x.id)&&!await write(sb.from('transactions').insert(x),'Couldn’t save transaction to database: '))return;
+      }
+      if(pendingSettings){pend=true;await saveSettings()}
+    }
+    pendingTx=[];pendingDeletes=[];pendingSettings=null;ready=true;
+  }finally{
+    loading=false;
+  }
+}
 
 /* ---------- UI events ---------- */
 const shift=n=>{const[y,m]=M.split('-').map(Number);M=ym(new Date(y,m-1+n,1));render()};
@@ -223,7 +341,9 @@ $('#tf').onsubmit=e=>{
   const a=Math.abs(+$('#amt').value),f=e.target.elements;if(!a)return;
   const x={id:uuid(),type:f.type.value,cur:f.cur.value,cat:$('#cat').value,amt:a,date:$('#date').value,note:$('#note').value.trim()};
   S.tx.push(x);M=x.date.slice(0,7);$('#amt').value=$('#note').value='';render();$('#amt').focus();
-  queue();
+  saveLocal();
+  if(U&&ready)write(sb.from('transactions').insert(x),'Couldn’t save transaction to database: ');
+  else{pendingTx.push(x);say('Saved locally while database connects')}
 };
 $('#cf').onsubmit=e=>{
   e.preventDefault();
@@ -233,7 +353,7 @@ $('#cf').onsubmit=e=>{
 };
 document.addEventListener('click',e=>{
   const d=e.target.closest('[data-del]'),c=e.target.closest('[data-cdel]');
-  if(d){const id=d.dataset.del;S.tx=S.tx.filter(x=>x.id!==id);render();queue()}
+  if(d){const id=d.dataset.del;S.tx=S.tx.filter(x=>x.id!==id);render();saveLocal();if(U&&ready)write(sb.from('transactions').delete().eq('id',id),'Couldn’t delete transaction from database: ');else{pendingDeletes.push(id);say('Saved locally while database connects')}}
   else if(c){S.cats=S.cats.filter(x=>x!==c.dataset.cdel);catOpts();render();queue()}
 });
 $('#exp').onclick=()=>{
@@ -246,7 +366,30 @@ let th;try{th=localStorage.getItem(TH)}catch(e){}
 document.documentElement.dataset.theme=th||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');
 $('#date').value=today();catOpts();render();
 sync();
-save();
+const local={...S,tx:[...S.tx]};
+(async()=>{
+  try{
+    if(!window.supabase)throw new Error('The Supabase client script did not load.');
+    sb=window.supabase.createClient(SUPABASE_URL,SUPABASE_ANON_KEY);
+    sb.auth.onAuthStateChange((event)=>{
+      if(event==='SIGNED_OUT'&&U){U=null;session=null;ready=false;say('Database session ended. Reload to reconnect.',1)}
+    });
+    const{data,error}=await sb.auth.getSession();
+    if(error)throw error;
+    let session=data.session;
+    if(!session){
+      const{data:anonymous,error:authError}=await sb.auth.signInAnonymously();
+      if(authError)throw new Error('Anonymous sign-in failed: '+authError.message+' Enable anonymous sign-ins in Supabase Auth settings.');
+      session=anonymous.session;
+    }
+    if(!session)throw new Error('Supabase did not return an authenticated session.');
+    document.addEventListener('visibilitychange',refresh);
+    setInterval(refresh,30000);
+    await begin(session,local);
+  }catch(e){
+    say('Couldn’t connect to database: '+e.message,1);
+  }
+})();
 })();
 </script>
 </body>
